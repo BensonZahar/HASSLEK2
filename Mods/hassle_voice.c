@@ -50,6 +50,7 @@
  */
 #pragma once
 #include "hassle_core.c"
+#include "hm_vk.h"                         /* токен «vk1.…» — шлём в VK вместо Telegram */
 
 #if defined(__aarch64__) || defined(VC_TEST_HOOK)
 #define VC_HOOK 1
@@ -367,7 +368,7 @@ static const char* vc_kind(const VcPkt* p) {
    через HTTP /voice/cfg (на диск не пишутся). Очередь короткая: если Telegram не успевает, самые новые реплики отбрасываются, а не копятся. */
 #define VC_TG_Q        32
 #define VC_TG_MIN_MS   400                   /* короче — щелчки и обрывки, не шлём */
-#define VC_UP_HEAD     4096                  /* место под заголовки multipart перед файлом (подпись + кнопки reply_markup) */
+#define VC_UP_HEAD     6144                  /* место под заголовки multipart перед файлом (подпись + кнопки reply_markup) */
 #define VC_UP_MAX      (3 * 1024 * 1024)     /* файл больше (>10 мин речи) не шлём; в .bss — память занимается только по факту записи */
 /* Реплика целиком (Ogg/Opus) лежит в куче, на диск не пишется (VC_KEEP_FILES 0). data принадлежит заданию: стирает его воркер после отправки;
    исключение — буфер последней реплики (g_vc_last), он живёт, пока не придёт следующая, для «/voice tg test». */
@@ -382,8 +383,8 @@ static volatile int g_vc_haveLast;
 static volatile int g_vc_lastDone;           /* 1 — с последней репликой закончили (отправлена/не нужна): буфер можно освободить, когда придёт новая */
 static volatile int g_vc_tg;                 /* 1 — слать в Telegram */
 static volatile int g_vc_tgCfg;              /* 1 — токен и чат заданы */
-static char g_vc_tgTok[160], g_vc_tgChat[48], g_vc_tgWho[48];
-#define VC_KB_MAX 1400
+static char g_vc_tgTok[HMVK_TOK_MAX], g_vc_tgChat[48], g_vc_tgWho[48];
+#define VC_KB_MAX 3000
 static char g_vc_tgKb[2][2][VC_KB_MAX];      /* reply_markup для sendVoice (JSON, только ASCII) — присылает скрипт. [буфер][0 — для всех, 1 — для игрока: «%P» меняется на его ID (кнопка лицензии)]; два буфера: отправитель не видит недописанную строку */
 static volatile int g_vc_tgKbIdx;            /* какой буфер актуален */
 static volatile int g_vc_tgKbSet;            /* 1 — клавиатура задана */
@@ -615,9 +616,9 @@ out:
 
 static unsigned g_vc_boundSeq;
 static void vc_tg_send(const VcTgJob* j) {
-    char cap[700], bd[64], tok[160], chat[48], who[48], kb[VC_KB_MAX]; Buf b; unsigned long total; int code = 0, asDoc = 0, retry = 0, att, i;
+    char cap[700], bd[64], tok[HMVK_TOK_MAX], chat[48], who[48], kb[VC_KB_MAX]; Buf b; unsigned long total; int code = 0, asDoc = 0, retry = 0, att, i;
     if (!g_vc_tgCfg) return;
-    for (i = 0; g_vc_tgTok[i] && i < 159; i++) tok[i] = g_vc_tgTok[i];
+    for (i = 0; g_vc_tgTok[i] && i < HMVK_TOK_MAX - 1; i++) tok[i] = g_vc_tgTok[i];
     tok[i] = 0;
     for (i = 0; g_vc_tgChat[i] && i < 47; i++) chat[i] = g_vc_tgChat[i];
     chat[i] = 0;
@@ -640,6 +641,16 @@ static void vc_tg_send(const VcTgJob* j) {
     g_vc_tgMsg[0] = 0;
     b_init(&b, bd, sizeof bd); b_s(&b, "----hassle"); b_int(&b, time(NULL)); b_int(&b, (long)++g_vc_boundSeq);
     vc_tg_caption(j, who, cap, sizeof cap);
+    if (hmvk_is_token(tok)) {                                           /* VK: голосовое в диалог peer_id из токена */
+        long mid = 0;
+        if (!j->data || j->len < 64) return;
+        hmvk_plain(cap);
+        code = hmvk_send(tok, 1, j->data, (unsigned long)j->len, cap, kb, 0, &mid, g_vc_tgMsg, sizeof g_vc_tgMsg);
+        g_vc_tgCode = code;
+        if (code == 200) __atomic_fetch_add(&g_vc_tgSent, 1, __ATOMIC_RELAXED);
+        else { __atomic_fetch_add(&g_vc_tgFail, 1, __ATOMIC_RELAXED); dlog2("voice: VK не принял: ", g_vc_tgMsg); }
+        return;
+    }
     total = vc_tg_build(bd, chat, j, cap, kb, 0);
     for (att = 0; total && att < 4; att++) {
         code = vc_tg_post(tok, asDoc ? "sendDocument" : "sendVoice", bd, total, &retry);
@@ -1181,7 +1192,7 @@ static int vc_flag_get(const char* name) {
 static void vc_copy(char* dst, unsigned cap, const char* src) { unsigned i; for (i = 0; src[i] && i + 1 < cap; i++) dst[i] = src[i]; dst[i] = 0; }
 /* <папка voice>/tg.txt: 1-я строка — токен бота, 2-я — chat_id, 3-я (необязательно) — метка аккаунта в подписи. Пустые строки пропускаются. 1 — прочитан и годен. */
 static int vc_cfg_load(void) {
-    char p[360], buf[512], tok[160], chat[48], who[48]; int fd, n, i, line = 0, k = 0;
+    char p[360], buf[1024], tok[HMVK_TOK_MAX], chat[48], who[48]; int fd, n, i, line = 0, k = 0;
     tok[0] = chat[0] = who[0] = 0;
     if (!vc_prepare_dir()) return 0;
     vc_flag_path("tg.txt", p, sizeof p);
@@ -1274,7 +1285,7 @@ static void vc_http_status(int c) {
     for (i = 0; g_vc_tgMsg[i] && k + 2 < sizeof m; i++) { char ch = g_vc_tgMsg[i]; m[k++] = (ch == '"' || ch == '\\' || (unsigned char)ch < 32) ? ' ' : ch; }
     m[k] = 0;
     b_init(&b, js, sizeof js);
-    b_s(&b, "{\"v\":1,\"id\":\""); b_s(&b, id);
+    b_s(&b, "{\"v\":1,\"vk\":1,\"id\":\""); b_s(&b, id);
     b_s(&b, "\",\"on\":"); b_int(&b, g_vc_on ? 1 : 0);
     b_s(&b, ",\"hooked\":"); b_int(&b, g_vc_state == 1 ? 1 : 0);
     b_s(&b, ",\"mode\":\""); b_s(&b, g_vc_mode == VC_MODE_NEAR ? "near" : "all");
@@ -1296,7 +1307,7 @@ static void vc_kb_check(char* s, unsigned cap) {                       /* пус
 }
 static void vc_http_cfg(int c, const char* rq) {
     static const char okj[] = "{\"ok\":true}", bad[] = "{\"ok\":false,\"err\":\"bad_args\"}", nocfg[] = "{\"ok\":false,\"err\":\"no_token\"}";
-    char tok[160], chat[48], who[48], v[16], kbq[VC_KB_MAX], kpq[VC_KB_MAX]; int hasK, hasC;
+    char tok[HMVK_TOK_MAX], chat[48], who[48], v[16], kbq[VC_KB_MAX], kpq[VC_KB_MAX]; int hasK, hasC;
     hasK = vc_qparam(rq, "k", tok, sizeof tok); hasC = vc_qparam(rq, "c", chat, sizeof chat);
     if (hasK != hasC || (hasK && (!tok[0] || !chat[0]))) { vc_respond(c, "200 OK", "application/json", bad, sizeof bad - 1); return; }
     if (hasK) {
@@ -1344,12 +1355,18 @@ static void* vc_http_main(void* arg) {
         dlog_i("voice: HTTP слушает порт ", g_vc_httpPort);
         for (;;) {
             int c = accept(fd, NULL, NULL);
-            char rq[4096]; long n; struct vc_tv t;
+            char rq[8192]; long n; struct vc_tv t;
             if (c < 0) { usleep(100000); continue; }
             t.sec = 5; t.usec = 0;
             setsockopt(c, 1, 20, &t, sizeof t);
             setsockopt(c, 1, 21, &t, sizeof t);
             n = recv(c, rq, sizeof rq - 1, 0);
+            while (n > 0 && n < (long)sizeof rq - 1) {                /* длинный запрос (ключ VK, кнопки) может прийти частями */
+                long z = 0, m; while (z + 3 < n && !(rq[z] == '\r' && rq[z + 1] == '\n' && rq[z + 2] == '\r' && rq[z + 3] == '\n')) z++;
+                if (z + 3 < n) break;
+                m = recv(c, rq + n, sizeof rq - 1 - n, 0); if (m <= 0) break;
+                n += m;
+            }
             if (n > 0) {
                 rq[n] = 0;
                 if (sprefix(rq, "OPTIONS ")) vc_respond(c, "204 No Content", "text/plain", "", 0);

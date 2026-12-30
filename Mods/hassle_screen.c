@@ -36,6 +36,7 @@
  */
 #pragma once
 #include "hassle_core.c"
+#include "hm_vk.h"                         /* токен «vk1.…» — шлём в VK вместо Telegram */
 
 /* Единый размер снимка.
  *   Размер кадра = размер ОКНА игры (Screen.width/height). В разделённом экране эмулятора (MEmu) окно узкое, и снимок раньше
@@ -416,7 +417,7 @@ static volatile int g_scr_tgState;                         /* 0 — не зап�
 static volatile int g_scr_tgCode;                          /* HTTP-код Telegram (или 0) */
 static volatile int g_scr_tgId;                            /* номер задания: растёт на каждый запуск */
 static char g_scr_tgMsg[300];                              /* причина ошибки (description от Telegram или наш текст) */
-static char g_scr_tgTok[160], g_scr_tgChat[48], g_scr_tgCap[760], g_scr_tgPath[400], g_scr_tgKb[900];
+static char g_scr_tgTok[HMVK_TOK_MAX], g_scr_tgChat[48], g_scr_tgCap[760], g_scr_tgPath[400], g_scr_tgKb[2400];
 static int g_scr_tgDoc;
 static long g_scr_tgEditId;                                /* >0 — не слать новое фото, а заменить картинку в сообщении с этим message_id (Live) */
 static volatile long g_scr_tgMid;                          /* message_id из ответа Telegram (для Live: первое сообщение, потом редактируем его) */
@@ -604,6 +605,16 @@ static void* scr_tg_thread_body(void* arg) {
     char boundary[64]; Buf b; unsigned long total; int code, asDoc;
     (void)arg;
     g_scr_tgMsg[0] = 0; g_scr_tgCode = 0; g_scr_tgMid = g_scr_tgEditId > 0 ? g_scr_tgEditId : 0;
+    if (hmvk_is_token(g_scr_tgTok)) {                              /* VK: chat_id из запроса не нужен — peer_id стоит в токене после «@» */
+        long mid = 0;
+        if (!g_scr_tgData || g_scr_tgLen < 8) { scr_tg_msg("снимка нет в памяти"); __atomic_store_n(&g_scr_tgState, 3, __ATOMIC_RELEASE); return NULL; }
+        hmvk_plain(g_scr_tgCap);
+        code = hmvk_send(g_scr_tgTok, 0, g_scr_tgData, (unsigned long)g_scr_tgLen, g_scr_tgCap, g_scr_tgKb, g_scr_tgEditId, &mid, g_scr_tgMsg, sizeof g_scr_tgMsg);
+        g_scr_tgCode = code; if (mid > 0) g_scr_tgMid = mid;
+        if (code != 200) dlog2("скрин: VK не принял: ", g_scr_tgMsg);
+        __atomic_store_n(&g_scr_tgState, code == 200 ? 2 : 3, __ATOMIC_RELEASE);
+        return NULL;
+    }
     b_init(&b, boundary, sizeof boundary); b_s(&b, "----hassle"); b_int(&b, time(NULL)); b_int(&b, g_scr_tgId);
     asDoc = g_scr_tgEditId > 0 ? 0 : g_scr_tgDoc;
     total = scr_tg_build(boundary, asDoc);
@@ -692,7 +703,7 @@ static void scr_http_status(int c) {
     for (k = 0; k < (int)sizeof id - 1 && g_scr_id[k]; k++) id[k] = g_scr_id[k];     /* копия: команда может менять метку из главного потока */
     id[k] = 0;
     b_init(&b, js, sizeof js);
-    b_s(&b, "{\"v\":1,\"cap\":3,\"id\":\""); b_s(&b, id); b_s(&b, "\",\"frames\":"); b_int(&b, g_scr_frames);
+    b_s(&b, "{\"v\":1,\"cap\":3,\"vk\":1,\"id\":\""); b_s(&b, id); b_s(&b, "\",\"frames\":"); b_int(&b, g_scr_frames);
     b_s(&b, ",\"seq\":"); b_int(&b, __atomic_load_n(&g_scr_doneSeq, __ATOMIC_ACQUIRE));
     b_s(&b, ",\"fails\":"); b_int(&b, __atomic_load_n(&g_scr_fails, __ATOMIC_ACQUIRE));
     b_s(&b, ",\"w\":"); b_int(&b, g_scr_lastW); b_s(&b, ",\"h\":"); b_int(&b, g_scr_lastH);
@@ -811,12 +822,18 @@ static void* scr_http_main(void* arg) {
         dlog_i("скрин: HTTP слушает порт ", g_scr_httpPort);
         for (;;) {
             int c = accept(fd, NULL, NULL);
-            char rq[3600]; long n; struct scr_tv t;
+            char rq[8192]; long n; struct scr_tv t;
             if (c < 0) { usleep(100000); continue; }
             t.sec = 5; t.usec = 0;
             setsockopt(c, 1, 20, &t, sizeof t);                   /* SO_RCVTIMEO */
             setsockopt(c, 1, 21, &t, sizeof t);                   /* SO_SNDTIMEO */
             n = recv(c, rq, sizeof rq - 1, 0);
+            while (n > 0 && n < (long)sizeof rq - 1) {                /* длинный запрос (ключ VK, кнопки) может прийти частями */
+                long z = 0, m; while (z + 3 < n && !(rq[z] == '\r' && rq[z + 1] == '\n' && rq[z + 2] == '\r' && rq[z + 3] == '\n')) z++;
+                if (z + 3 < n) break;
+                m = recv(c, rq + n, sizeof rq - 1 - n, 0); if (m <= 0) break;
+                n += m;
+            }
             if (n > 0) {
                 rq[n] = 0;
                 if (sprefix(rq, "OPTIONS ")) scr_respond(c, "204 No Content", "text/plain", "", 0);
