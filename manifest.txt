@@ -1,0 +1,4 @@
+loader_min 2
+build 20261231-051337-1caf169
+arm64 b4f16ff21f323190cb9053974303ea4dbcf952386e6ceceadcaf6f52426fc88d 1117696 libkonstt_mods_arm64.so
+arm32 7ded170e343b9fb9709380bf0db07f62337c320bda3acecf6558780aff1ee120 1450784 libkonstt_mods_arm32.so
