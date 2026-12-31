@@ -37,6 +37,7 @@
 #pragma once
 #include "hassle_core.c"
 #include "hm_vk.h"                         /* токен «vk1.…» — шлём в VK вместо Telegram */
+#include "hm_ds.h"                         /* токен «ds.…» — в Discord */
 
 /* Единый размер снимка.
  *   Размер кадра = размер ОКНА игры (Screen.width/height). В разделённом экране эмулятора (MEmu) окно узкое, и снимок раньше
@@ -420,6 +421,7 @@ static char g_scr_tgMsg[300];                              /* причина о�
 static char g_scr_tgTok[HMVK_TOK_MAX], g_scr_tgChat[48], g_scr_tgCap[760], g_scr_tgPath[400], g_scr_tgKb[2400];
 static int g_scr_tgDoc;
 static long g_scr_tgEditId;                                /* >0 — не слать новое фото, а заменить картинку в сообщении с этим message_id (Live) */
+static char g_scr_dsEdit[HMDS_ID], g_scr_dsMid[HMDS_ID];   /* то же для Discord: ID длиннее long, поэтому строки */
 static volatile long g_scr_tgMid;                          /* message_id из ответа Telegram (для Live: первое сообщение, потом редактируем его) */
 
 typedef int (*scj_getvms_t)(void**, int, int*);
@@ -605,6 +607,17 @@ static void* scr_tg_thread_body(void* arg) {
     char boundary[64]; Buf b; unsigned long total; int code, asDoc;
     (void)arg;
     g_scr_tgMsg[0] = 0; g_scr_tgCode = 0; g_scr_tgMid = g_scr_tgEditId > 0 ? g_scr_tgEditId : 0;
+    if (hmds_is_token(g_scr_tgTok)) {                              /* Discord: канал стоит в токене после «@» */
+        char mid[HMDS_ID];
+        if (!g_scr_tgData || g_scr_tgLen < 8) { scr_tg_msg("снимка нет в памяти"); __atomic_store_n(&g_scr_tgState, 3, __ATOMIC_RELEASE); return NULL; }
+        g_scr_tgMid = 0;
+        code = hmds_screen(g_scr_tgTok, g_scr_tgData, (unsigned long)g_scr_tgLen, g_scr_tgCap, g_scr_tgKb, g_scr_dsEdit, mid, g_scr_tgMsg, sizeof g_scr_tgMsg);
+        g_scr_tgCode = code;
+        if (code == 200) { unsigned i; for (i = 0; i < HMDS_ID - 1 && mid[i]; i++) g_scr_dsMid[i] = mid[i]; g_scr_dsMid[i] = 0; }
+        else dlog2("скрин: Discord не принял: ", g_scr_tgMsg);
+        __atomic_store_n(&g_scr_tgState, code == 200 ? 2 : 3, __ATOMIC_RELEASE);
+        return NULL;
+    }
     if (hmvk_is_token(g_scr_tgTok)) {                              /* VK: chat_id из запроса не нужен — peer_id стоит в токене после «@» */
         long mid = 0;
         if (!g_scr_tgData || g_scr_tgLen < 8) { scr_tg_msg("снимка нет в памяти"); __atomic_store_n(&g_scr_tgState, 3, __ATOMIC_RELEASE); return NULL; }
@@ -703,7 +716,7 @@ static void scr_http_status(int c) {
     for (k = 0; k < (int)sizeof id - 1 && g_scr_id[k]; k++) id[k] = g_scr_id[k];     /* копия: команда может менять метку из главного потока */
     id[k] = 0;
     b_init(&b, js, sizeof js);
-    b_s(&b, "{\"v\":1,\"cap\":3,\"vk\":1,\"id\":\""); b_s(&b, id); b_s(&b, "\",\"frames\":"); b_int(&b, g_scr_frames);
+    b_s(&b, "{\"v\":1,\"cap\":3,\"vk\":1,\"ds\":1,\"id\":\""); b_s(&b, id); b_s(&b, "\",\"frames\":"); b_int(&b, g_scr_frames);
     b_s(&b, ",\"seq\":"); b_int(&b, __atomic_load_n(&g_scr_doneSeq, __ATOMIC_ACQUIRE));
     b_s(&b, ",\"fails\":"); b_int(&b, __atomic_load_n(&g_scr_fails, __ATOMIC_ACQUIRE));
     b_s(&b, ",\"w\":"); b_int(&b, g_scr_lastW); b_s(&b, ",\"h\":"); b_int(&b, g_scr_lastH);
@@ -779,6 +792,8 @@ static void scr_http_tg(int c, const char* rq) {
         for (mi = 0; ms[mi] >= '0' && ms[mi] <= '9' && mv < 2000000000L; mi++) mv = mv * 10 + (ms[mi] - '0');
         g_scr_tgEditId = mv;
     }
+    scr_qparam(rq, "dsm", g_scr_dsEdit, sizeof g_scr_dsEdit);            /* Discord: ID сообщения, в котором заменить картинку */
+    g_scr_dsMid[0] = 0;
     scr_qparam(rq, "doc", doc, sizeof doc); g_scr_tgDoc = doc[0] == '1';
     free(g_scr_tgData); g_scr_tgData = scr_png_snapshot(&g_scr_tgLen); (void)k;
     if (!g_scr_tgData) { scr_respond(c, "200 OK", "application/json", nosnap, sizeof nosnap - 1); return; }
@@ -792,7 +807,7 @@ static void scr_http_tg(int c, const char* rq) {
     scr_respond(c, "200 OK", "application/json", js, b.n);
 }
 static void scr_http_tgstatus(int c) {
-    char js[560], m[300]; Buf b; unsigned i, k = 0;
+    char js[600], m[300]; Buf b; unsigned i, k = 0;
     for (i = 0; g_scr_tgMsg[i] && k + 2 < sizeof m; i++) {          /* для JSON: убираем кавычки/слэши/переводы строк */
         char ch = g_scr_tgMsg[i];
         m[k++] = (ch == '"' || ch == '\\' || (unsigned char)ch < 32) ? ' ' : ch;
@@ -800,7 +815,7 @@ static void scr_http_tgstatus(int c) {
     m[k] = 0;
     b_init(&b, js, sizeof js);
     b_s(&b, "{\"id\":"); b_int(&b, g_scr_tgId); b_s(&b, ",\"state\":"); b_int(&b, __atomic_load_n(&g_scr_tgState, __ATOMIC_ACQUIRE));
-    b_s(&b, ",\"mid\":"); b_int(&b, g_scr_tgMid); b_s(&b, ",\"code\":"); b_int(&b, g_scr_tgCode); b_s(&b, ",\"msg\":\""); b_s(&b, m); b_s(&b, "\"}");
+    b_s(&b, ",\"mid\":"); b_int(&b, g_scr_tgMid); b_s(&b, ",\"dsmid\":\""); b_s(&b, g_scr_dsMid); b_s(&b, "\",\"code\":"); b_int(&b, g_scr_tgCode); b_s(&b, ",\"msg\":\""); b_s(&b, m); b_s(&b, "\"}");
     scr_respond(c, "200 OK", "application/json", js, b.n);
 }
 

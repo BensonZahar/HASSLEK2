@@ -51,6 +51,7 @@
 #pragma once
 #include "hassle_core.c"
 #include "hm_vk.h"                         /* токен «vk1.…» — шлём в VK вместо Telegram */
+#include "hm_ds.h"                         /* токен «ds.…» — в Discord */
 
 #if defined(__aarch64__) || defined(VC_TEST_HOOK)
 #define VC_HOOK 1
@@ -641,6 +642,14 @@ static void vc_tg_send(const VcTgJob* j) {
     g_vc_tgMsg[0] = 0;
     b_init(&b, bd, sizeof bd); b_s(&b, "----hassle"); b_int(&b, time(NULL)); b_int(&b, (long)++g_vc_boundSeq);
     vc_tg_caption(j, who, cap, sizeof cap);
+    if (hmds_is_token(tok)) {                                           /* Discord: голосовое в канал из токена */
+        if (!j->data || j->len < 64) return;
+        code = hmds_voice(tok, j->data, (unsigned long)j->len, j->durMs, cap, kb, g_vc_tgMsg, sizeof g_vc_tgMsg);
+        g_vc_tgCode = code;
+        if (code == 200) __atomic_fetch_add(&g_vc_tgSent, 1, __ATOMIC_RELAXED);
+        else { __atomic_fetch_add(&g_vc_tgFail, 1, __ATOMIC_RELAXED); dlog2("voice: Discord не принял: ", g_vc_tgMsg); }
+        return;
+    }
     if (hmvk_is_token(tok)) {                                           /* VK: голосовое в диалог peer_id из токена */
         long mid = 0;
         if (!j->data || j->len < 64) return;
@@ -1285,7 +1294,7 @@ static void vc_http_status(int c) {
     for (i = 0; g_vc_tgMsg[i] && k + 2 < sizeof m; i++) { char ch = g_vc_tgMsg[i]; m[k++] = (ch == '"' || ch == '\\' || (unsigned char)ch < 32) ? ' ' : ch; }
     m[k] = 0;
     b_init(&b, js, sizeof js);
-    b_s(&b, "{\"v\":1,\"vk\":1,\"id\":\""); b_s(&b, id);
+    b_s(&b, "{\"v\":1,\"vk\":1,\"ds\":1,\"id\":\""); b_s(&b, id);
     b_s(&b, "\",\"on\":"); b_int(&b, g_vc_on ? 1 : 0);
     b_s(&b, ",\"hooked\":"); b_int(&b, g_vc_state == 1 ? 1 : 0);
     b_s(&b, ",\"mode\":\""); b_s(&b, g_vc_mode == VC_MODE_NEAR ? "near" : "all");
